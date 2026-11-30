@@ -1,6 +1,7 @@
 importScripts("https://cdn.jsdelivr.net/pyodide/v0.26.4/full/pyodide.js");
 
 let pyodide = null;
+let packagesReady = false;
 let modelLoaded = false;
 
 const FILE_CANDIDATES = {
@@ -38,9 +39,19 @@ async function fetchFirstAvailable(urls) {
 
 async function initEngine() {
   if (!pyodide) {
-    self.postMessage({ type: "progress", message: "Pyodide WebAssembly 런타임 및 NumPy·OpenPyXL 패키지 로딩 중..." });
+    self.postMessage({ type: "progress", message: "Pyodide WebAssembly 런타임 로딩 중..." });
     pyodide = await loadPyodide();
-    await pyodide.loadPackage(["numpy", "openpyxl"]);
+  }
+
+  if (!packagesReady) {
+    self.postMessage({ type: "progress", message: "NumPy 및 패키지 설치기(micropip) 로딩 중..." });
+    await pyodide.loadPackage(["numpy", "micropip"]);
+    self.postMessage({ type: "progress", message: "엑셀 파서(openpyxl) 설치 중..." });
+    await pyodide.runPythonAsync(`
+import micropip
+await micropip.install("openpyxl")
+`);
+    packagesReady = true;
   }
 
   if (!modelLoaded) {
