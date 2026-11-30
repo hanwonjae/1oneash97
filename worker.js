@@ -1,6 +1,7 @@
 importScripts("https://cdn.jsdelivr.net/pyodide/v0.26.4/full/pyodide.js");
 
 let pyodide = null;
+let modelLoaded = false;
 
 const FILE_CANDIDATES = {
   class: [
@@ -36,15 +37,25 @@ async function fetchFirstAvailable(urls) {
 }
 
 async function initEngine() {
-  if (pyodide) return;
-  self.postMessage({ type: "progress", message: "Pyodide WebAssembly 런타임 및 NumPy·OpenPyXL 패키지 로딩 중..." });
-  pyodide = await loadPyodide();
-  await pyodide.loadPackage(["numpy", "openpyxl"]);
+  if (!pyodide) {
+    self.postMessage({ type: "progress", message: "Pyodide WebAssembly 런타임 및 NumPy·OpenPyXL 패키지 로딩 중..." });
+    pyodide = await loadPyodide();
+    await pyodide.loadPackage(["numpy", "openpyxl"]);
+  }
 
-  const modelResp = await fetch("./model.py");
-  if (!modelResp.ok) throw new Error("model.py 파일을 불러오지 못했습니다.");
-  const modelCode = await modelResp.text();
-  pyodide.runPython(modelCode);
+  if (!modelLoaded) {
+    self.postMessage({ type: "progress", message: "분석 엔진(model.py) 불러오는 중..." });
+    const modelResp = await fetch("./model.py", { cache: "no-cache" });
+    if (!modelResp.ok) {
+      throw new Error(`model.py 파일을 불러오지 못했습니다. (HTTP ${modelResp.status})`);
+    }
+    const modelCode = await modelResp.text();
+    if (!modelCode.includes("def parse_classification_excel")) {
+      throw new Error("model.py 파일에 올바른 파이썬 코드가 들어 있지 않습니다. model.py 내용을 다시 확인해 주세요.");
+    }
+    pyodide.runPython(modelCode);
+    modelLoaded = true;
+  }
 }
 
 self.onmessage = async (event) => {
