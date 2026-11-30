@@ -1,0 +1,372 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>K-IO 2023 | 산업연관 구조·공급망 병목 및 집계편의 분석 웹앱</title>
+  <link rel="stylesheet" href="./style.css" />
+  <script defer src="./app.js"></script>
+</head>
+<body>
+  <header class="hero">
+    <div class="container">
+      <p class="eyebrow">2023년 연장 투입산출표 · 생산자가격 · 기본(380) / 소(165) / 중(83) / 대(33) 통합</p>
+      <h1>K-IO 2023: 산업연관 구조 · 공급망 병목 및 분류 집계편의 분석기</h1>
+      <p class="subtitle">
+        한국은행 4대 분류체계 투입산출표와 상품분류 매핑표를 브라우저 내 Python(Pyodide)으로 통합 분석하여
+        수요견인(Leontief)·공급병목(Ghosh)·전후방 연쇄효과 및 분류 집계편의(Aggregation Bias)를 검증합니다.
+      </p>
+    </div>
+  </header>
+
+  <nav class="main-nav" aria-label="분석 모듈 메뉴">
+    <div class="container nav-inner">
+      <button type="button" class="tab-btn active" data-tab="explorer">1. 원자료·계층 탐색</button>
+      <button type="button" class="tab-btn" data-tab="simulator">2. 수요·공급 충격 시뮬레이터</button>
+      <button type="button" class="tab-btn" data-tab="linkages">3. 전후방 연쇄·병목 매핑</button>
+      <button type="button" class="tab-btn" data-tab="aggregation">4. 4대 분류 집계편의 연구</button>
+    </div>
+  </nav>
+
+  <main class="container">
+    <!-- 데이터 로드 및 계수 정합성 검증 패널 -->
+    <aside class="control-banner" aria-label="분석 자료 로딩 및 검증">
+      <div class="banner-top">
+        <div class="status-wrap">
+          <span class="badge badge-idle" id="engine-badge">대기 중</span>
+          <p id="status" role="status">
+            <strong>"4대 분류체계 전체 자료 불러오기"</strong> 버튼을 눌러 2023년 투입산출표(기본·소·중·대분류)와 상품분류표를 로드하세요.
+          </p>
+        </div>
+        <div class="load-actions">
+          <button id="load-all" class="btn btn-primary" type="button">4대 분류체계 전체 자료 불러오기</button>
+        </div>
+      </div>
+
+      <details class="validation-box">
+        <summary>수리경제학 계수 정합성 자동 검증 결과 (A = Ad + Am, Leontief 역행렬, V + M = 1 항등식)</summary>
+        <pre id="validation">아직 자료를 불러오지 않았습니다. 자료 로딩 후 4개 분류체계 전체의 행렬 검증 결과가 출력됩니다.</pre>
+      </details>
+    </aside>
+
+    <!-- [모듈 1] 원자료 및 계층 구조 탐색기 -->
+    <section id="tab-explorer" class="tab-panel active">
+      <div class="section-header">
+        <h2>1. 다차원 원자료 시트 및 상품분류 계층 탐색</h2>
+        <p>4개 분류 기준(기본 380 · 소 165 · 중 83 · 대 33)의 12개 원자료 시트를 전환하며 산업 부문과 요약·분석지표 행의 단위를 정확히 구분해 조회합니다.</p>
+      </div>
+
+      <div class="grid-controls">
+        <label>
+          분류 체계 선택
+          <select id="exp-scale" disabled>
+            <option value="basic">기본부문 (380개 산업)</option>
+            <option value="small">통합소분류 (165개 산업)</option>
+            <option value="medium">통합중분류 (83개 산업)</option>
+            <option value="large">통합대분류 (33개 산업)</option>
+          </select>
+        </label>
+
+        <label>
+          원자료 시트 (12개 표)
+          <select id="exp-sheet" disabled></select>
+        </label>
+
+        <label>
+          행 코드·명칭 검색
+          <input id="exp-row-search" type="text" placeholder="예: 4012, 전기승용차, 부가가치계, 영향력" disabled />
+        </label>
+
+        <label>
+          조회할 행 선택 (산업 vs 요약행 구분)
+          <select id="exp-row" disabled></select>
+        </label>
+      </div>
+
+      <div class="unit-strip">
+        <span class="unit-pill" id="exp-unit-badge">단위: 자료 대기</span>
+        <span id="exp-unit-desc">자료를 불러오면 선택한 시트와 행 유형에 맞는 정확한 측정 단위가 표시됩니다.</span>
+      </div>
+
+      <div id="exp-hierarchy-box" class="hierarchy-card" hidden></div>
+
+      <div class="sub-toolbar">
+        <label class="inline-search">
+          열(투입처·최종수요 항목) 검색
+          <input id="exp-col-search" type="text" placeholder="열 코드 또는 산업·항목명 검색 (예: 수출, 민간소비, 반도체)" disabled />
+        </label>
+        <button id="exp-download" class="btn btn-outline" type="button" disabled>현재 조회 행 CSV 저장</button>
+      </div>
+
+      <div class="table-scroll">
+        <table>
+          <caption id="exp-caption">기본 자료를 불러온 후 원자료 셀 값이 표시됩니다.</caption>
+          <thead>
+            <tr>
+              <th>열 코드</th>
+              <th>열 구분</th>
+              <th>열 이름</th>
+              <th class="num">원자료 값</th>
+              <th>적용 단위</th>
+            </tr>
+          </thead>
+          <tbody id="exp-cells"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- [모듈 2] 수요견인(Leontief) & 공급병목(Ghosh) 시뮬레이터 -->
+    <section id="tab-simulator" class="tab-panel" hidden>
+      <div class="section-header">
+        <h2>2. 수요견인(Leontief) 및 공급병목(Ghosh) 파급효과 시뮬레이터</h2>
+        <p>
+          수입 완제품을 제외한 <strong>국산 최종수요 충격(Leontief 모형)</strong>과 핵심 상류 산업의
+          <strong>공급·부가가치 충격(Ghosh 공급주도 모형)</strong>을 모든 분류체계에서 비교 시뮬레이션합니다.
+        </p>
+      </div>
+
+      <div class="sim-setup-card">
+        <div class="grid-controls">
+          <label>
+            분석 분류 기준
+            <select id="sim-scale" disabled>
+              <option value="basic">기본부문 (380부문)</option>
+              <option value="small">통합소분류 (165부문)</option>
+              <option value="medium">통합중분류 (83부문)</option>
+              <option value="large">통합대분류 (33부문)</option>
+            </select>
+          </label>
+
+          <label>
+            경제 분석 모형
+            <select id="sim-mode" disabled>
+              <option value="leontief">수요견인 모형 (Leontief: ΔX = (I - Ad)⁻¹ ΔYd)</option>
+              <option value="ghosh">공급병목 모형 (Ghosh: ΔX' = ΔV' (I - Bd)⁻¹)</option>
+            </select>
+          </label>
+
+          <label>
+            연구용 정책 시나리오 프리셋
+            <select id="sim-preset" disabled>
+              <option value="">-- 직접 입력 또는 연구 프리셋 선택 --</option>
+              <option value="ev_transition">[기본부문] 친환경 전기차 전환 (전기승용차 +1조 원)</option>
+              <option value="ice_car">[기본부문] 내연기관 승용차 증산 (승용차 +1조 원)</option>
+              <option value="ai_sw">[기본부문] AI·소프트웨어 디지털 투자 (SW개발 +1조 원)</option>
+              <option value="semi_equip">[기본부문] 반도체 설비투자 확대 (반도체제조기계 +1조 원)</option>
+            </select>
+          </label>
+        </div>
+
+        <form id="sim-form" class="shock-builder">
+          <label>
+            산업 검색
+            <input id="sim-sector-search" type="text" placeholder="산업 코드 또는 이름 (예: 승용차, 건설, 반도체)" disabled />
+          </label>
+          <label>
+            대상 산업 선택
+            <select id="sim-sector" required disabled></select>
+          </label>
+          <label>
+            충격 규모 (단위: 백만원)
+            <input id="sim-amount" type="number" min="0.01" step="any" value="100000" required disabled />
+          </label>
+          <div class="form-btns">
+            <button id="sim-add" class="btn btn-secondary" type="submit" disabled>시나리오에 추가</button>
+          </div>
+        </form>
+        <p class="note">단위 안내: 1,000백만원 = 10억 원 / 100,000백만원 = 1,000억 원 / 1,000,000백만원 = 1조 원</p>
+
+        <ul id="sim-basket" class="basket-list"></ul>
+
+        <div class="run-bar">
+          <button id="sim-run" class="btn btn-primary" type="button" disabled>파급효과 계산 실행</button>
+          <button id="sim-clear" class="btn btn-outline" type="button">시나리오 비우기</button>
+          <span id="sim-status" role="status">충격 시나리오를 추가한 뒤 계산을 실행하세요.</span>
+        </div>
+      </div>
+
+      <div id="sim-results" hidden>
+        <div id="sim-cards" class="kpi-grid"></div>
+
+        <div class="result-block">
+          <div class="block-head">
+            <h3 id="sim-chart-title">생산유발액 상위 15개 산업 (단위: 백만원)</h3>
+            <button id="sim-download" class="btn btn-outline" type="button">전체 산업 파급결과 CSV 다운로드</button>
+          </div>
+          <div id="sim-bars" class="bar-chart"></div>
+        </div>
+
+        <div class="table-scroll">
+          <table>
+            <caption id="sim-caption">산업별 파급효과 상세 내역 (단위: 백만원, 생산유발액 내림차순)</caption>
+            <thead>
+              <tr>
+                <th>순위</th>
+                <th>산업 코드</th>
+                <th>산업명</th>
+                <th class="num">생산유발액 (백만원)</th>
+                <th class="num">부가가치유발액 (백만원)</th>
+                <th class="num">수입유발액 (백만원)</th>
+                <th class="num">생산기여비중 (%)</th>
+              </tr>
+            </thead>
+            <tbody id="sim-rows"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- [모듈 3] 전후방 연쇄효과 및 공급병목 산업 4사분면 매핑 -->
+    <section id="tab-linkages" class="tab-panel" hidden>
+      <div class="section-header">
+        <h2>3. 산업조직론 전후방 연쇄효과 및 핵심 공급병목 산업 분석</h2>
+        <p>
+          <strong>영향력계수(후방연쇄, BL)</strong>와 <strong>감응도계수(전방연쇄, FL)</strong>, 그리고 연계 집중도를 나타내는
+          <strong>변이계수(CV)</strong>를 산출하여 한국 산업의 구조적 위상을 4사분면으로 분류합니다.
+        </p>
+      </div>
+
+      <div class="grid-controls">
+        <label>
+          분석 분류 기준
+          <select id="lnk-scale" disabled>
+            <option value="large">통합대분류 (33부문 — 거시 구조 조망에 적합)</option>
+            <option value="medium">통합중분류 (83부문)</option>
+            <option value="small">통합소분류 (165부문)</option>
+            <option value="basic">기본부문 (380부문 — 미시 병목 발굴에 적합)</option>
+          </select>
+        </label>
+
+        <label>
+          산업 유형 필터
+          <select id="lnk-filter-type" disabled>
+            <option value="ALL">전체 유형 보기</option>
+            <option value="KEY">핵심 기간산업 (BL &gt; 1, FL &gt; 1)</option>
+            <option value="FORWARD">전방 공급병목산업 (BL ≤ 1, FL &gt; 1)</option>
+            <option value="BACKWARD">후방 수요견인산업 (BL &gt; 1, FL ≤ 1)</option>
+            <option value="INDEPENDENT">독립형 산업 (BL ≤ 1, FL ≤ 1)</option>
+          </select>
+        </label>
+
+        <label>
+          산업 검색
+          <input id="lnk-search" type="text" placeholder="산업 코드 또는 이름 검색" disabled />
+        </label>
+      </div>
+
+      <div id="lnk-summary-cards" class="kpi-grid"></div>
+
+      <div class="result-block">
+        <div class="block-head">
+          <h3>전후방 연쇄효과 4사분면 구조도 (X축: 영향력계수 BL, Y축: 감응도계수 FL, 기준선 = 1.0)</h3>
+          <button id="lnk-download" class="btn btn-outline" type="button" disabled>연쇄효과 지표 CSV 다운로드</button>
+        </div>
+        <div id="lnk-svg-wrap" class="svg-container"></div>
+      </div>
+
+      <div class="table-scroll">
+        <table>
+          <caption>산업별 전후방 연쇄효과 및 집중도 지표 (단위: 지수 [전산업 평균=1.0] 및 무차원 변이계수)</caption>
+          <thead>
+            <tr>
+              <th>코드</th>
+              <th>산업명</th>
+              <th>산업조직 유형</th>
+              <th class="num">영향력계수 (BL)</th>
+              <th class="num">감응도계수 (FL)</th>
+              <th class="num">후방집중도 (CV_b)</th>
+              <th class="num">전방집중도 (CV_f)</th>
+              <th class="num">총산출액 (백만원)</th>
+            </tr>
+          </thead>
+          <tbody id="lnk-rows"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- [모듈 4] 4대 분류체계 통합 집계편의(Aggregation Bias) 심층 연구 -->
+    <section id="tab-aggregation" class="tab-panel" hidden>
+      <div class="section-header">
+        <h2>4. 4대 분류체계 통합 집계편의(Aggregation Bias) 비교 분석</h2>
+        <p>
+          동일한 최종수요 충격(ΔYd)을 <strong>기본부문(380)</strong>과 상위 통합표(<strong>소분류 165 · 중분류 83 · 대분류 33</strong>)에
+          동시에 적용하여, 산업 통합으로 인해 발생하는 <strong>승수 왜곡(Aggregation Bias)과 국내 부가가치 포착률 오차</strong>를 정량 진단합니다.
+        </p>
+      </div>
+
+      <div class="sim-setup-card">
+        <div class="grid-controls">
+          <label>
+            대표 연구 사례 선택
+            <select id="agg-preset" disabled>
+              <option value="4012">사례 1: 4012 전기승용차 (고수입의존 신산업 vs 자동차 평균의 괴리)</option>
+              <option value="4011">사례 2: 4011 승용차 (전통 내연기관차의 국내 공급망 밀도)</option>
+              <option value="6212">사례 3: 6212 소프트웨어 개발 공급 (고부가가치 무형자산 산업)</option>
+              <option value="3941">사례 4: 3941 반도체 제조용 기계 (핵심 자본재 수입유발 구조)</option>
+            </select>
+          </label>
+
+          <label>
+            기본부문(380) 검색
+            <input id="agg-sector-search" type="text" placeholder="기본부문 코드 또는 이름 검색" disabled />
+          </label>
+
+          <label>
+            분석 대상 기본부문 (380개 중 선택)
+            <select id="agg-sector" disabled></select>
+          </label>
+
+          <label>
+            국산 최종수요 증가액 (단위: 백만원)
+            <input id="agg-amount" type="number" min="1" step="any" value="1000000" disabled />
+          </label>
+        </div>
+
+        <div class="run-bar">
+          <button id="agg-run" class="btn btn-primary" type="button" disabled>4대 분류 동시 비교 실행</button>
+          <span id="agg-status" role="status">기본부문 산업을 선택하고 4대 분류 동시 비교를 실행하세요.</span>
+        </div>
+      </div>
+
+      <div id="agg-results" hidden>
+        <div id="agg-hierarchy-card" class="hierarchy-card"></div>
+        <div id="agg-insight-box" class="insight-box"></div>
+
+        <div class="result-block">
+          <div class="block-head">
+            <h3>분류 해상도별 총유발액 및 계수 비교 (기준: 기본부문 380)</h3>
+            <button id="agg-download" class="btn btn-outline" type="button">집계편의 분석표 CSV 다운로드</button>
+          </div>
+          <div id="agg-chart" class="agg-visual"></div>
+        </div>
+
+        <div class="table-scroll">
+          <table>
+            <caption>4대 분류체계별 승수 및 유발액 비교표 (단위: 계수[무차원], 유발액[백만원], 편향오차율[%])</caption>
+            <thead>
+              <tr>
+                <th>분류 체계</th>
+                <th>매핑 코드</th>
+                <th>매핑 산업명</th>
+                <th class="num">생산유발계수</th>
+                <th class="num">부가가치유발계수</th>
+                <th class="num">수입유발계수</th>
+                <th class="num">국내부가가치 포착률(%)</th>
+                <th class="num">부가가치유발액 (백만원)</th>
+                <th class="num">기준 대비 편향오차(%)</th>
+              </tr>
+            </thead>
+            <tbody id="agg-table-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container">
+      <p>데이터 출처: 한국은행 2023년 연장 투입산출표(생산자가격 기준 · 기본/소/중/대분류) 및 2020 기준년 상품분류표 · 브라우저 내 Pyodide WebAssembly 정적 연산</p>
+    </div>
+  </footer>
+</body>
+</html>
