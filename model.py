@@ -1,12 +1,14 @@
 import io
 import json
-import openpyxl
+import re
+import zipfile
+import xml.etree.ElementTree as ET
 import numpy as np
 
 DATASETS = {}
 HIERARCHY = {
-    "basic_to_meta": {},   # basic_code -> {basic, small, medium, large}
-    "rows": []             # full 380 mapping list
+    "basic_to_meta": {},
+    "rows": []
 }
 
 SHEET_UNITS = {
@@ -25,9 +27,132 @@ SHEET_UNITS = {
 }
 
 
+def _read_xlsx_stdlib(file_bytes):
+    """외부 패키지 없이 Python 기본 내장 모듈(zipfile, xml)로 .xlsx 시트를 읽습니다."""
+    NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    NS_REL  = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    NS_PKG  = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+    with zipfile.ZipFile(io.BytesIO(file_bytes)) as zf:
+        shared_strings = []
+        if "xl/sharedStrings.xml" in zf.namelist():
+            with zf.open("xl/sharedStrings.xml") as f:
+                root = ET.parse(f).getroot()
+                for si in root.findall(f"{{{NS_MAIN}}}si"):
+                    shared_strings.append("".join(t.text or "" for t in si.iter(f"{{{NS_MAIN}}}t")))
+
+        rid_to_target = {}
+        with zf.open("xl/_rels/workbook.xml.rels") as f:
+            rels_root = ET.parse(f).getroot()
+            for rel in rels_root.findall(f"{{{NS_PKG}}}Relationship"):
+                rid = rel.attrib.get("Id")
+                target = rel.attrib.get("Target", "")
+                if target.startswith("/"):
+                    target = target.lstrip("/")
+                elif not target.startswith("xl/"):
+                    target = "xl/" + target
+                rid_to_target[rid] = target
+
+        sheet_names = []
+        sheet_targets = []
+        with zf.open("xl/workbook.xml") as f:
+            wb_root = ET.parse(f).getroot()
+            sheets_el = wb_root.find(f"{{{NS_MAIN}}}sheets")
+            for sh in sheets_el.findall(f"{{{NS_MAIN}}}sheet"):
+                sheet_names.append(sh.attrib["name"])
+                sheet_targets.append(rid_to_target[sh.attrib[f"{{{NS_REL}}}id"]])
+
+        col_re = re.compile(r"([A-Z]+)")
+
+        def col_to_idx(col_str):
+            idx = 0
+            for ch in col_str:
+                idx = idx * 26 + (ord(ch) - 64)
+            return idx - 1
+
+        sheets_data = {}
+        tag_row = f"{{{NS_MAIN}}}row"
+        tag_c = f"{{{NS_MAIN}}}c"
+        tag_v = f"{{{NS_MAIN}}}v"
+        tag_is = f"{{{NS_MAIN}}}is"
+        tag_t = f"{{{NS_MAIN}}}t"
+
+        for sname, target in zip(sheet_names, sheet_targets):
+            rows_dict = {}
+            max_r = -1
+            max_c = -1
+            with zf.open(target) as f:
+                for _, elem in ET.iterparse(f, events=("end",)):
+                    if elem.tag == tag_row:
+                        r_num = int(elem.attrib.get("r", max_r + 2)) - 1
+                        if r_num > max_r:
+                            max_r = r_num
+                        row_cells = {}
+                        c_auto = 0
+                        for c_el in elem:
+                            if c_el.tag != tag_c:
+                                continue
+                            ref = c_el.attrib.get("r")
+                            if ref:
+                                c_idx = col_to_idx(col_re.match(ref).group(1))
+                            else:
+                                c_idx = c_auto
+                            c_auto = c_idx + 1
+                            if c_idx > max_c:
+                                max_c = c_idx
+                            ctype = c_el.attrib.get("t")
+                            val = None
+                            if ctype == "s":
+                                v_el = c_el.find(tag_v)
+                                if v_el is not None and v_el.text is not None:
+                                    val = shared_strings[int(v_el.text)]
+                            elif ctype == "inlineStr":
+                                is_el = c_el.find(tag_is)
+                                if is_el is not None:
+                                    val = "".join(t.text or "" for t in is_el.iter(tag_t))
+                            elif ctype == "str":
+                                v_el = c_el.find(tag_v)
+                                val = v_el.text if v_el is not None else ""
+                            elif ctype == "b":
+                                v_el = c_el.find(tag_v)
+                                val = (v_el.text == "1") if v_el is not None else False
+                            elif ctype == "e":
+                                val = None
+                            else:
+                                v_el = c_el.find(tag_v)
+                                if v_el is not None and v_el.text is not None:
+                                    txt = v_el.text
+                                    try:
+                                        fval = float(txt)
+                                        val = int(fval) if fval.is_integer() and ("." not in txt and "e" not in txt.lower()) else fval
+                                    except ValueError:
+                                        val = txt
+                            if val is not None:
+                                row_cells[c_idx] = val
+                        rows_dict[r_num] = row_cells
+                        elem.clear()
+
+            ncols = max_c + 1 if max_c >= 0 else 0
+            dense_rows = []
+            for r_idx in range(max_r + 1):
+                rcells = rows_dict.get(r_idx)
+                if not rcells:
+                    dense_rows.append([None] * ncols)
+                else:
+                    row_arr = [None] * ncols
+                    for ci, cv in rcells.items():
+                        row_arr[ci] = cv
+                    dense_rows.append(row_arr)
+            sheets_data[sname] = dense_rows
+
+    return sheet_names, sheets_data
+
+
 def _clean_str(v):
     if v is None:
         return ""
+    if isinstance(v, float) and v.is_integer():
+        return str(int(v))
     return str(v).replace("\n", " ").strip()
 
 
@@ -41,10 +166,8 @@ def _to_float(v):
 
 
 def parse_classification_excel(file_bytes):
-    wb = openpyxl.load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
-    ws = wb["부문분류"]
-    rows = list(ws.iter_rows(values_only=True))
-    wb.close()
+    _, sheets = _read_xlsx_stdlib(file_bytes)
+    rows = sheets["부문분류"]
 
     cur_s = ("", "")
     cur_m = ("", "")
@@ -83,13 +206,11 @@ def parse_classification_excel(file_bytes):
 
 
 def parse_io_excel(scale_key, scale_label, file_bytes):
-    wb = openpyxl.load_workbook(io.BytesIO(file_bytes), read_only=True, data_only=True)
-    sheet_names = wb.sheetnames
+    sheet_names, sheets_data = _read_xlsx_stdlib(file_bytes)
     raw_sheets = {}
 
     for sname in sheet_names:
-        ws = wb[sname]
-        all_rows = list(ws.iter_rows(values_only=True))
+        all_rows = sheets_data[sname]
         if len(all_rows) < 7:
             continue
 
@@ -102,12 +223,11 @@ def parse_io_excel(scale_key, scale_label, file_bytes):
             cn = _clean_str(col_names[j]) if j < len(col_names) else ""
             if not cc and not cn:
                 continue
-            is_summary_col = cc.startswith("9")
             cols.append({
                 "idx": j,
                 "code": cc,
                 "name": cn,
-                "type": "요약·최종수요" if is_summary_col else "산업부문"
+                "type": "요약·최종수요" if cc.startswith("9") else "산업부문"
             })
 
         parsed_rows = []
@@ -117,12 +237,11 @@ def parse_io_excel(scale_key, scale_label, file_bytes):
             rn = _clean_str(r[1]) if len(r) > 1 else ""
             if not rc and not rn:
                 continue
-            is_summary_row = rc.startswith("9")
             vals = [_to_float(r[c["idx"]]) if c["idx"] < len(r) else 0.0 for c in cols]
             parsed_rows.append({
                 "code": rc,
                 "name": rn,
-                "type": "요약·분석지표" if is_summary_row else "산업부문",
+                "type": "요약·분석지표" if rc.startswith("9") else "산업부문",
                 "values": vals
             })
 
@@ -130,9 +249,7 @@ def parse_io_excel(scale_key, scale_label, file_bytes):
             "cols": cols,
             "rows": parsed_rows
         }
-    wb.close()
 
-    # 산업 목록 추출 (국산투입계수(Ad)의 산업부문 행 기준)
     ad_sheet = raw_sheets["국산투입계수(Ad)"]
     ind_rows = [r for r in ad_sheet["rows"] if r["type"] == "산업부문"]
     codes = [r["code"] for r in ind_rows]
@@ -143,8 +260,7 @@ def parse_io_excel(scale_key, scale_label, file_bytes):
         sh = raw_sheets[sname]
         mat = np.zeros((n, n), dtype=float)
         for i in range(n):
-            row_vals = sh["rows"][i]["values"]
-            mat[i, :] = row_vals[:n]
+            mat[i, :] = sh["rows"][i]["values"][:n]
         return mat
 
     Ad = get_square_matrix("국산투입계수(Ad)")
@@ -155,27 +271,22 @@ def parse_io_excel(scale_key, scale_label, file_bytes):
     V_sheet = get_square_matrix("부가가치유발계수")
     Zd = get_square_matrix("A표_국산거래표(생산자)")
 
-    # 부가가치율 벡터 v (총투입계수(A)에서 코드 9690)
     va_row = next(r for r in raw_sheets["총투입계수(A)"]["rows"] if r["code"] == "9690")
     v_vec = np.array(va_row["values"][:n], dtype=float)
 
-    # 총산출액 벡터 X (A표_총거래표(생산자)에서 열 코드 9310)
     tot_sheet = raw_sheets["A표_총거래표(생산자)"]
     out_col_pos = next(idx for idx, c in enumerate(tot_sheet["cols"]) if c["code"] == "9310")
     X_vec = np.array([tot_sheet["rows"][i]["values"][out_col_pos] for i in range(n)], dtype=float)
 
-    # 레온티에프 역행렬 & 유발계수 행렬 직접 산출
     I = np.eye(n)
     L_calc = np.linalg.inv(I - Ad)
     M_calc = Am @ L_calc
     V_calc = v_vec[:, None] * L_calc
 
-    # 고쉬(Ghosh) 배분계수행렬 Bd & 고쉬 역행렬 G = (I - Bd)^-1
     inv_X = np.divide(1.0, X_vec, out=np.zeros_like(X_vec), where=X_vec > 0)
     Bd = inv_X[:, None] * Zd
     G_calc = np.linalg.inv(I - Bd)
 
-    # 정합성 검증 지표 계산
     err_A = float(np.max(np.abs(A - (Ad + Am))))
     err_L = float(np.max(np.abs(L_sheet - L_calc)))
     err_M = float(np.max(np.abs(M_sheet - M_calc)))
@@ -183,19 +294,13 @@ def parse_io_excel(scale_key, scale_label, file_bytes):
     active = X_vec > 0
     col_sum_err = float(np.max(np.abs((V_calc[:, active].sum(axis=0) + M_calc[:, active].sum(axis=0)) - 1.0)))
 
-    # 전후방 연쇄효과 (영향력계수 BL, 감응도계수 FL, 변이계수 CV)
-    # 한국은행 산식: 유효 산업부문 기준 평균으로 정규화
     L_sub = L_calc[np.ix_(active, active)]
-    n_act = L_sub.shape[0]
-    col_sums_act = L_sub.sum(axis=0)
-    row_sums_act = L_sub.sum(axis=1)
-    mean_col = float(col_sums_act.mean())
-    mean_row = float(row_sums_act.mean())
+    mean_col = float(L_sub.sum(axis=0).mean())
+    mean_row = float(L_sub.sum(axis=1).mean())
 
     bl_full = L_calc.sum(axis=0) / mean_col
     fl_full = L_calc.sum(axis=1) / mean_row
 
-    # 변이계수 (표준편차 / 평균): 낮을수록 전 산업에 고르게 파급, 높을수록 특정 소수 산업에 편중
     col_means = L_calc.mean(axis=0)
     col_stds = L_calc.std(axis=0)
     cv_b = np.divide(col_stds, col_means, out=np.zeros_like(col_means), where=col_means > 0)
@@ -258,7 +363,6 @@ def get_sheet_row_detail(scale_key, sheet_name, row_idx):
     rc = row["code"]
 
     base_unit, base_desc = SHEET_UNITS.get(sheet_name, ("단위 확인", ""))
-    # 요약행 코드별 정밀 단위 판정
     if rc == "9812":
         unit = "퍼센트 (%)"
         desc = "최종수요 항목별 유발액 구성비 합계 (100.0%)"
@@ -278,9 +382,7 @@ def get_sheet_row_detail(scale_key, sheet_name, row_idx):
     cells = []
     for j, col in enumerate(sh["cols"]):
         cc = col["code"]
-        cell_unit = unit
-        if cc == "9802":
-            cell_unit = "무차원 지수 (평균=1.0)"
+        cell_unit = "무차원 지수 (평균=1.0)" if cc == "9802" else unit
         cells.append({
             "col_code": cc,
             "col_name": col["name"],
@@ -315,12 +417,10 @@ def run_simulation(scale_key, mode, shocks):
 
     total_shock = float(shock_vec.sum())
     if mode == "ghosh":
-        # 공급주도 모형: ΔX' = ΔV' * G  => ΔX = G^T * ΔV
         prod_vec = ds["G"].T @ shock_vec
         va_vec = ds["v_vec"] * prod_vec
         imp_vec = np.zeros(n, dtype=float)
     else:
-        # 수요견인 모형: ΔX = L * ΔYd
         prod_vec = ds["L"] @ shock_vec
         va_vec = ds["V"] @ shock_vec
         imp_vec = ds["M"] @ shock_vec
