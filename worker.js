@@ -44,13 +44,8 @@ async function initEngine() {
   }
 
   if (!packagesReady) {
-    self.postMessage({ type: "progress", message: "NumPy 및 패키지 설치기(micropip) 로딩 중..." });
-    await pyodide.loadPackage(["numpy", "micropip"]);
-    self.postMessage({ type: "progress", message: "엑셀 파서(openpyxl) 설치 중..." });
-    await pyodide.runPythonAsync(`
-import micropip
-await micropip.install("openpyxl")
-`);
+    self.postMessage({ type: "progress", message: "수치연산 엔진(NumPy) 로딩 중..." });
+    await pyodide.loadPackage("numpy");
     packagesReady = true;
   }
 
@@ -61,9 +56,6 @@ await micropip.install("openpyxl")
       throw new Error(`model.py 파일을 불러오지 못했습니다. (HTTP ${modelResp.status})`);
     }
     const modelCode = await modelResp.text();
-    if (!modelCode.includes("def parse_classification_excel")) {
-      throw new Error("model.py 파일에 올바른 파이썬 코드가 들어 있지 않습니다. model.py 내용을 다시 확인해 주세요.");
-    }
     pyodide.runPython(modelCode);
     modelLoaded = true;
   }
